@@ -68,31 +68,27 @@ async fn retry_with<F, Fut, T, P>(
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, Box<dyn Error + Send + Sync>>>,
-    P: Fn(&reqwest::Error) -> bool,
+    P: Fn(&(dyn Error + Send + Sync + 'static)) -> bool,
 {
     let mut attempt = 0;
     loop {
         match f().await {
             Ok(result) => return Ok(result),
             Err(err) => {
-                let is_reqwest_error = err.downcast_ref::<reqwest::Error>().is_some();
-                if is_reqwest_error && attempt + 1 < max_retries {
-                    let reqwest_err = err.downcast_ref::<reqwest::Error>().unwrap();
-                    if is_retryable(reqwest_err) {
-                        attempt += 1;
-                        let base = Duration::from_secs(2u64.pow(attempt.min(6)));
-                        let jitter_ms = rand::rng().random_range(0..500u64);
-                        let delay = base + Duration::from_millis(jitter_ms);
-                        tracing::warn!(
-                            "Transient error (attempt {}/{}): {}. Retrying in {:?}",
-                            attempt,
-                            max_retries,
-                            reqwest_err,
-                            delay
-                        );
-                        sleep(delay).await;
-                        continue;
-                    }
+                if attempt + 1 < max_retries && is_retryable(&*err) {
+                    attempt += 1;
+                    let base = Duration::from_secs(2u64.pow(attempt.min(6)));
+                    let jitter_ms = rand::rng().random_range(0..500u64);
+                    let delay = base + Duration::from_millis(jitter_ms);
+                    tracing::warn!(
+                        "Transient error (attempt {}/{}): {}. Retrying in {:?}",
+                        attempt,
+                        max_retries,
+                        err,
+                        delay
+                    );
+                    sleep(delay).await;
+                    continue;
                 }
                 return Err(err);
             }
@@ -110,7 +106,17 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, Box<dyn Error + Send + Sync>>>,
 {
-    retry_with(max_retries, is_transient_error, f).await
+    retry_with(
+        max_retries,
+        |err| {
+            err.is::<tokio::time::error::Elapsed>()
+                || err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(is_transient_error)
+        },
+        f,
+    )
+    .await
 }
 
 /// Retries only on connect-phase errors. Use for non-idempotent calls (e.g. file
@@ -125,7 +131,15 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, Box<dyn Error + Send + Sync>>>,
 {
-    retry_with(max_retries, is_connect_phase_error, f).await
+    retry_with(
+        max_retries,
+        |err| {
+            err.downcast_ref::<reqwest::Error>()
+                .is_some_and(is_connect_phase_error)
+        },
+        f,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -161,19 +175,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_with_does_not_retry_non_reqwest_errors() {
+    async fn retry_transient_does_not_retry_arbitrary_io_errors() {
         let calls = std::sync::atomic::AtomicU32::new(0);
-        let result: Result<(), _> = retry_with(
-            3,
-            |_| true,
-            || async {
-                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err::<(), Box<dyn Error + Send + Sync>>(Box::new(std::io::Error::other("x")))
-            },
-        )
+        let result: Result<(), _> = retry_transient(3, || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<(), Box<dyn Error + Send + Sync>>(Box::new(std::io::Error::other("x")))
+        })
         .await;
         assert!(result.is_err());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_transient_retries_header_timeout() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        retry_transient(2, || async {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::timeout(Duration::from_millis(1), std::future::pending::<()>())
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

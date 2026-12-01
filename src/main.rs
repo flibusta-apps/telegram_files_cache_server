@@ -40,7 +40,7 @@ async fn main() {
     // Get database pool
     let pool = db::get_pg_pool().await;
 
-    // Run migrations
+    // Repair the known historical checksum rewrite, then run SQLx migrations.
     info!("Running database migrations...");
     run_migrations(&pool)
         .await

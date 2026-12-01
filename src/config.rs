@@ -8,13 +8,18 @@ pub struct Config {
     pub postgres_host: String,
     pub postgres_port: u16,
     pub postgres_db: String,
+    pub postgres_sslmode: sqlx::postgres::PgSslMode,
+    pub postgres_sslrootcert: Option<std::path::PathBuf>,
 
     pub db_max_connections: u32,
     pub db_acquire_timeout_secs: u64,
 
     pub cache_warmup_concurrency: usize,
+    pub max_inflight_fills: usize,
 
     pub upload_timeout_secs: u64,
+    pub files_download_header_timeout_secs: u64,
+    pub files_download_body_idle_timeout_secs: u64,
 
     pub cross_normalized_reuse: bool,
 
@@ -69,13 +74,29 @@ impl Config {
                 .parse()
                 .expect("POSTGRES_PORT must be a valid u16"),
             postgres_db: get_env("POSTGRES_DB"),
+            postgres_sslmode: std::env::var("POSTGRES_SSLMODE")
+                .ok()
+                .map(|mode| mode.trim().parse().expect("POSTGRES_SSLMODE is invalid"))
+                .unwrap_or_default(),
+            postgres_sslrootcert: std::env::var_os("POSTGRES_SSLROOTCERT")
+                .filter(|path| !path.is_empty())
+                .map(Into::into),
 
             db_max_connections: get_parsed_or("DB_MAX_CONNECTIONS", 10),
             db_acquire_timeout_secs: get_parsed_or("DB_ACQUIRE_TIMEOUT_SECS", 5),
 
             cache_warmup_concurrency: get_parsed_or("CACHE_WARMUP_CONCURRENCY", 4),
+            max_inflight_fills: get_parsed_or("MAX_INFLIGHT_FILLS", 8),
 
             upload_timeout_secs: get_parsed_or("UPLOAD_TIMEOUT_SECS", 720),
+            files_download_header_timeout_secs: get_parsed_or(
+                "FILES_DOWNLOAD_HEADER_TIMEOUT_SECS",
+                660,
+            ),
+            files_download_body_idle_timeout_secs: get_parsed_or(
+                "FILES_DOWNLOAD_BODY_IDLE_TIMEOUT_SECS",
+                30,
+            ),
 
             cross_normalized_reuse: get_parsed_or("CROSS_NORMALIZED_REUSE", true),
 
@@ -120,6 +141,18 @@ impl Config {
         assert!(
             self.upload_timeout_secs > 0,
             "UPLOAD_TIMEOUT_SECS must be > 0"
+        );
+        assert!(
+            self.max_inflight_fills > 0,
+            "MAX_INFLIGHT_FILLS must be > 0"
+        );
+        assert!(
+            self.files_download_header_timeout_secs > 0,
+            "FILES_DOWNLOAD_HEADER_TIMEOUT_SECS must be > 0"
+        );
+        assert!(
+            self.files_download_body_idle_timeout_secs > 0,
+            "FILES_DOWNLOAD_BODY_IDLE_TIMEOUT_SECS must be > 0"
         );
     }
 }

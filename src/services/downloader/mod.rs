@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use reqwest::{Response, StatusCode};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use reqwest::{header::HeaderMap, Response, StatusCode};
 use serde::Deserialize;
 
 use crate::config::CONFIG;
@@ -23,6 +24,32 @@ fn build_url(segments: &[&str], query: &[(&str, &str)]) -> Result<reqwest::Url, 
 pub struct FilenameData {
     pub filename: String,
     pub filename_ascii: String,
+}
+
+impl FilenameData {
+    pub fn from_download_headers(headers: &HeaderMap) -> Result<Self, BoxError> {
+        let read = |name: &'static str| -> Result<String, BoxError> {
+            let value = headers.get(name).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("missing {name} header"),
+                )
+            })?;
+            let filename = String::from_utf8(STANDARD.decode(value)?)?;
+            if filename.trim().is_empty() || filename.contains('\0') {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid {name} filename"),
+                )
+                .into());
+            }
+            Ok(filename)
+        };
+        Ok(Self {
+            filename: read("x-filename-b64")?,
+            filename_ascii: read("x-filename-b64-ascii")?,
+        })
+    }
 }
 
 pub async fn download_from_downloader(
@@ -92,10 +119,7 @@ pub async fn get_filename(
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         match serde_json::from_str::<FilenameData>(&text) {
-            Ok(mut v) => {
-                cached_filename(&mut v, &object_type);
-                Ok(v)
-            }
+            Ok(v) => Ok(v),
             Err(err) => {
                 tracing::error!(
                     "Failed to decode FilenameData from downloader: {}. Response body: {:?}",
@@ -109,34 +133,25 @@ pub async fn get_filename(
     .await
 }
 
-// /filename has no force_zip query option. HTML is preserved as an archive by
-// the downloader; fb2zip already has the correct .zip extension.
-fn cached_filename(data: &mut FilenameData, object_type: &str) {
-    if object_type == "html" {
-        for filename in [&mut data.filename, &mut data.filename_ascii] {
-            if !filename.ends_with(".zip") {
-                filename.push_str(".zip");
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn html_cached_filename_keeps_archive_extension() {
-        let mut data = FilenameData {
-            filename: "Книга.html".into(),
-            filename_ascii: "Book.html".into(),
-        };
-        cached_filename(&mut data, "html");
-        assert_eq!(data.filename, "Книга.html.zip");
-        assert_eq!(data.filename_ascii, "Book.html.zip");
-        cached_filename(&mut data, "html");
-        assert_eq!(data.filename_ascii, "Book.html.zip");
-        cached_filename(&mut data, "fb2zip");
-        assert_eq!(data.filename_ascii, "Book.html.zip");
+    fn download_headers_preserve_the_real_html_packaging() {
+        for (filename, ascii) in [
+            ("Книга.html", "book.html"),
+            ("Книга.html.zip", "book.html.zip"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-filename-b64", STANDARD.encode(filename).parse().unwrap());
+            headers.insert(
+                "x-filename-b64-ascii",
+                STANDARD.encode(ascii).parse().unwrap(),
+            );
+            let parsed = FilenameData::from_download_headers(&headers).unwrap();
+            assert_eq!(parsed.filename, filename);
+            assert_eq!(parsed.filename_ascii, ascii);
+        }
     }
 }
