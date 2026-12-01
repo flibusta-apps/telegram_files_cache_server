@@ -10,7 +10,6 @@ use axum::{
 use axum_prometheus::PrometheusMetricLayer;
 use sqlx::PgPool;
 use subtle::ConstantTimeEq;
-use tokio_util::io::ReaderStream;
 use tower_http::trace::{self, TraceLayer};
 use tracing::Level;
 
@@ -22,9 +21,8 @@ use crate::{
     serializers::CachedFile,
     services::{
         current_update_cache_status, delete_telegram_message, download_from_cache,
-        download_utils::{build_download_headers, get_response_async_read},
-        get_cached_file_copy, get_cached_file_or_cache, is_definitive_not_found_error,
-        try_start_update_cache,
+        download_utils::build_download_headers, get_cached_file_copy, get_cached_file_or_cache,
+        is_definitive_not_found_error, try_start_update_cache,
     },
 };
 
@@ -218,21 +216,12 @@ async fn download_cached_file(
         }
     };
 
-    let filename = data.filename.clone();
-    let filename_ascii = data.filename_ascii.clone();
-    let caption = data.caption.clone();
-
-    let content_length = data.response.content_length();
-
-    let reader = get_response_async_read(data.response);
-    let stream = ReaderStream::new(reader);
-    let body = Body::from_stream(stream);
-
+    let body = Body::from_stream(data.body);
     let headers = AppendHeaders(build_download_headers(
-        &filename,
-        &filename_ascii,
-        &caption,
-        content_length,
+        &data.filename,
+        &data.filename_ascii,
+        &data.caption,
+        data.content_length,
     ));
 
     (headers, body).into_response()

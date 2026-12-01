@@ -32,7 +32,7 @@ use tracing::Instrument;
 
 use crate::{
     config,
-    error::{rate_limit_secs, BoxError, SharedError},
+    error::{rate_limit_secs, BoxError, CacheFillBusy, SharedError},
     repository::CachedFileRepository,
     serializers::CachedFile,
     views::Database,
@@ -41,10 +41,13 @@ use crate::{
 use self::{
     book_library::{get_book, get_books},
     bots::ROUND_ROBIN_BOT,
-    download_utils::DownloadResult,
+    download_utils::{idle_response_body, peek_zip_prefix, DownloadBody, DownloadResult},
     downloader::{download_from_downloader, get_filename, FilenameData},
     retry::{BACKGROUND_MAX_RETRIES, INTERACTIVE_MAX_RETRIES},
-    telegram_files::{download_from_telegram_files, upload_to_telegram_files, UploadData},
+    telegram_files::{
+        download_from_telegram_files, files_download_body_idle, upload_to_telegram_files,
+        UploadData,
+    },
 };
 
 #[derive(Serialize)]
@@ -63,11 +66,10 @@ const TEMP_MESSAGE_TTL: std::time::Duration = std::time::Duration::from_secs(300
 
 /// Schedules deletion of a temp-channel copy after `TEMP_MESSAGE_TTL`. Each copy gets its
 /// own sleeping task, so (unlike a capacity-bounded cache) live copies are never deleted
-/// early because of eviction pressure.
-fn schedule_temp_message_deletion(message_id: i32) {
+/// early because of eviction pressure. These timers do not survive a restart.
+fn schedule_temp_message_deletion(bot: teloxide::Bot, message_id: i32) {
     tokio::spawn(async move {
         tokio::time::sleep(TEMP_MESSAGE_TTL).await;
-        let bot = ROUND_ROBIN_BOT.get_bot();
         if let Err(err) = bot
             .delete_message(
                 Recipient::Id(ChatId(config::CONFIG.temp_channel_id)),
@@ -109,6 +111,23 @@ impl Drop for FlightGuard {
     }
 }
 
+fn admit_flight(
+    map: &mut HashMap<CacheFileKey, Flight>,
+    key: CacheFileKey,
+    max_inflight: usize,
+    start: impl FnOnce() -> Flight,
+) -> Result<Flight, CacheFillBusy> {
+    if let Some(existing) = map.get(&key) {
+        return Ok(existing.clone());
+    }
+    if map.len() >= max_inflight {
+        return Err(CacheFillBusy);
+    }
+    let flight = start();
+    map.insert(key, flight.clone());
+    Ok(flight)
+}
+
 /// Runs `cache_file` through the single-flight registry. Used both by request handlers
 /// and by the warmup job so they never upload the same file concurrently.
 pub async fn cache_file_single_flight(
@@ -122,16 +141,21 @@ pub async fn cache_file_single_flight(
 
     let flight = {
         let mut map = lock_inflight();
-        if let Some(existing) = map.get(&key) {
-            existing.clone()
-        } else {
-            let key_for_cleanup = key.clone();
+        let key_for_cleanup = key.clone();
+        admit_flight(&mut map, key, config::CONFIG.max_inflight_fills, || {
             let task = tokio::spawn(async move {
+                // Do not construct this under the registry lock: Tokio can drop an
+                // unpolled task synchronously if the runtime is shutting down.
                 let _guard = FlightGuard(key_for_cleanup);
                 // Includes metadata, download, upload and retry backoff. Independent
                 // of request cancellation so dropped waiters cannot strand the key.
                 let deadline = std::time::Duration::from_secs(
-                    config::CONFIG.upload_timeout_secs.saturating_add(600),
+                    config::CONFIG.upload_timeout_secs.saturating_add(
+                        config::CONFIG
+                            .files_download_header_timeout_secs
+                            .saturating_add(60)
+                            .max(600),
+                    ),
                 );
                 match tokio::time::timeout(
                     deadline,
@@ -149,10 +173,8 @@ pub async fn cache_file_single_flight(
                     .map_err(|e| SharedError(Arc::new(e)))
             }
             .boxed();
-            let shared = fut.shared();
-            map.insert(key, shared.clone());
-            shared
-        }
+            fut.shared()
+        })?
     };
 
     flight.await.map_err(|e| Box::new(e) as BoxError)
@@ -342,7 +364,7 @@ pub async fn get_cached_file_copy(
         }
     };
 
-    schedule_temp_message_deletion(message_id.0);
+    schedule_temp_message_deletion(bot, message_id.0);
 
     Ok(CacheData {
         id: None,
@@ -384,7 +406,7 @@ pub async fn cache_file(
     let remote_id = book.remote_id;
     let caption = book.get_caption();
 
-    let upload_result = match reuse::try_reuse_from_opposite_normalized(
+    let (upload_result, filenames) = match reuse::try_reuse_from_opposite_normalized(
         object_id,
         &object_type,
         is_normalized,
@@ -394,7 +416,7 @@ pub async fn cache_file(
     )
     .await?
     {
-        reuse::ReuseOutcome::Uploaded(v) => v,
+        reuse::ReuseOutcome::Uploaded(upload, filenames) => (upload, filenames),
         reuse::ReuseOutcome::NotEligible => {
             let downloader_result = match download_from_downloader(
                 source_id,
@@ -415,8 +437,16 @@ pub async fn cache_file(
                 }
             };
 
-            match upload_to_telegram_files(downloader_result, caption, max_retries).await {
-                Ok(v) => v,
+            let filenames = FilenameData::from_download_headers(downloader_result.headers())?;
+            match upload_to_telegram_files(
+                downloader_result,
+                filenames.filename.clone(),
+                caption,
+                max_retries,
+            )
+            .await
+            {
+                Ok(v) => (v, filenames),
                 Err(err) => {
                     metrics::counter!("upload_failures_total").increment(1);
                     tracing::error!("{:?}", err);
@@ -433,18 +463,20 @@ pub async fn cache_file(
 
     // DO NOTHING on conflict: if a concurrent writer already cached this key, keep its row
     // and delete our freshly uploaded duplicate instead of orphaning/overwriting messages.
-    let inserted = sqlx::query_as!(
-        CachedFile,
-        r#"INSERT INTO cached_files (object_id, object_type, is_normalized, message_id, chat_id)
-        VALUES ($1, $2, $3, $4, $5)
+    let inserted = sqlx::query_as::<_, CachedFile>(
+        r#"INSERT INTO cached_files (object_id, object_type, is_normalized, message_id, chat_id, filename, filename_ascii)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (object_id, object_type, is_normalized) DO NOTHING
-        RETURNING id, object_id, object_type, is_normalized, message_id, chat_id, created_at"#,
-        object_id,
-        object_type,
-        is_normalized,
-        message_id,
-        chat_id
+        RETURNING id, object_id, object_type, is_normalized, message_id, chat_id, created_at,
+                  filename, filename_ascii"#,
     )
+    .bind(object_id)
+    .bind(&object_type)
+    .bind(is_normalized)
+    .bind(message_id)
+    .bind(chat_id)
+    .bind(filenames.filename)
+    .bind(filenames.filename_ascii)
     .fetch_optional(&db)
     .await;
 
@@ -531,18 +563,32 @@ pub async fn download_from_cache(
     cached_data: CachedFile,
     db: Database,
 ) -> Result<Option<DownloadResult>, BoxError> {
+    let filename_request = async {
+        match (&cached_data.filename, &cached_data.filename_ascii) {
+            (Some(filename), Some(filename_ascii)) => Ok((
+                FilenameData {
+                    filename: filename.clone(),
+                    filename_ascii: filename_ascii.clone(),
+                },
+                false,
+            )),
+            _ => get_filename(
+                cached_data.object_id,
+                cached_data.object_type.clone(),
+                cached_data.is_normalized,
+                INTERACTIVE_MAX_RETRIES,
+            )
+            .await
+            .map(|names| (names, cached_data.object_type == "html")),
+        }
+    };
     let (response_result, filename_result, book_result) = tokio::join!(
         download_from_telegram_files(
             cached_data.message_id,
             cached_data.chat_id,
             INTERACTIVE_MAX_RETRIES,
         ),
-        get_filename(
-            cached_data.object_id,
-            cached_data.object_type.clone(),
-            cached_data.is_normalized,
-            INTERACTIVE_MAX_RETRIES,
-        ),
+        filename_request,
         get_book(cached_data.object_id, INTERACTIVE_MAX_RETRIES),
     );
 
@@ -596,7 +642,7 @@ pub async fn download_from_cache(
         }
     };
 
-    let filename_data = match filename_result {
+    let (mut filename_data, legacy_html) = match filename_result {
         Ok(v) => v,
         Err(err) => {
             tracing::error!("{:?}", err);
@@ -612,6 +658,24 @@ pub async fn download_from_cache(
         }
     };
 
+    let content_length = response.content_length();
+    let mut body: DownloadBody = Box::pin(idle_response_body(response, files_download_body_idle()));
+    if legacy_html {
+        // Old rows have no download headers saved. Detect ZIP without re-caching
+        // or dropping the inspected bytes from the response stream.
+        let is_zip;
+        (is_zip, body) = peek_zip_prefix(body).await?;
+        if is_zip {
+            for filename in [
+                &mut filename_data.filename,
+                &mut filename_data.filename_ascii,
+            ] {
+                if !filename.ends_with(".zip") {
+                    filename.push_str(".zip");
+                }
+            }
+        }
+    }
     let FilenameData {
         filename,
         filename_ascii,
@@ -619,7 +683,8 @@ pub async fn download_from_cache(
     let caption = book.get_caption();
 
     Ok(Some(DownloadResult {
-        response,
+        body,
+        content_length,
         filename,
         filename_ascii,
         caption,
@@ -914,6 +979,23 @@ pub fn try_start_update_cache(db: Database) -> Option<UpdateCacheStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn flight_capacity_rejects_new_keys_but_allows_joining() {
+        let mut map = HashMap::new();
+        let key = (1, "fb2".into(), true);
+        let first = admit_flight(&mut map, key.clone(), 1, || {
+            async { Ok(None) }.boxed().shared()
+        })
+        .unwrap();
+        let rejected = admit_flight(&mut map, (2, "fb2".into(), true), 1, || {
+            panic!("spawned past capacity")
+        });
+        assert!(rejected.is_err());
+        let joined = admit_flight(&mut map, key, 1, || panic!("spawned a duplicate")).unwrap();
+        assert!(first.await.unwrap().is_none());
+        assert!(joined.await.unwrap().is_none());
+    }
 
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable Postgres with CREATE DATABASE permission"]

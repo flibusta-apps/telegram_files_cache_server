@@ -20,6 +20,17 @@ impl std::fmt::Display for NotFoundError {
 
 impl Error for NotFoundError {}
 
+#[derive(Debug)]
+pub struct CacheFillBusy;
+
+impl std::fmt::Display for CacheFillBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cache fill capacity exhausted")
+    }
+}
+
+impl Error for CacheFillBusy {}
+
 /// Default `Retry-After` (seconds) used when an upstream 429 carries no usable hint.
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 10;
 
@@ -121,10 +132,17 @@ pub async fn check_status(response: HttpResponse) -> Result<HttpResponse, BoxErr
 }
 
 /// Maps a service error to an HTTP response: upstream 429 → 429 + Retry-After + JSON,
-/// local DB failure → 500, everything else → 502.
+/// local cache fill overload → 503 + Retry-After, DB failure → 500, else → 502.
 pub fn error_response(err: &(dyn Error + 'static)) -> Response {
     if chain(err).any(|e| e.is::<NotFoundError>()) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if chain(err).any(|e| e.is::<CacheFillBusy>()) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "10")],
+        )
+            .into_response();
     }
     if let Some(secs) = rate_limit_secs(err) {
         return (
@@ -151,6 +169,13 @@ mod tests {
     fn shared_not_found_maps_to_404() {
         let error = SharedError(std::sync::Arc::new(Box::new(NotFoundError)));
         assert_eq!(error_response(&error).status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn cache_fill_overload_maps_to_503_with_retry_after() {
+        let response = error_response(&CacheFillBusy);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "10");
     }
 
     #[test]

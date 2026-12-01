@@ -15,16 +15,16 @@ impl CachedFileRepository {
         object_type: String,
         is_normalized: bool,
     ) -> Result<Option<CachedFile>, sqlx::Error> {
-        sqlx::query_as!(
-            CachedFile,
+        sqlx::query_as::<_, CachedFile>(
             r#"
-            SELECT id, object_id, object_type, is_normalized, message_id, chat_id, created_at
+            SELECT id, object_id, object_type, is_normalized, message_id, chat_id, created_at,
+                   filename, filename_ascii
             FROM cached_files
             WHERE object_id = $1 AND object_type = $2 AND is_normalized = $3"#,
-            object_id,
-            object_type,
-            is_normalized
         )
+        .bind(object_id)
+        .bind(object_type)
+        .bind(is_normalized)
         .fetch_optional(&self.db)
         .await
     }
@@ -35,17 +35,17 @@ impl CachedFileRepository {
         object_type: String,
         is_normalized: bool,
     ) -> Result<Option<CachedFile>, sqlx::Error> {
-        sqlx::query_as!(
-            CachedFile,
+        sqlx::query_as::<_, CachedFile>(
             r#"
             DELETE FROM cached_files
             WHERE object_id = $1 AND object_type = $2 AND is_normalized = $3
-            RETURNING id, object_id, object_type, is_normalized, message_id, chat_id, created_at
+            RETURNING id, object_id, object_type, is_normalized, message_id, chat_id, created_at,
+                      filename, filename_ascii
             "#,
-            object_id,
-            object_type,
-            is_normalized
         )
+        .bind(object_id)
+        .bind(object_type)
+        .bind(is_normalized)
         .fetch_optional(&self.db)
         .await
     }

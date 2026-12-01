@@ -84,6 +84,7 @@ pub async fn get_books(
         ("size", page_size.to_string()),
         ("uploaded_gte", uploaded_gte),
         ("uploaded_lte", uploaded_lte),
+        ("is_deleted", "false".to_owned()),
     ];
 
     _make_request("/api/v1/books/base", params, max_retries).await

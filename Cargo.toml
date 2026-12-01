@@ -49,8 +49,9 @@ futures = "0.3.31"
 teloxide = { version = "0.17.0", features = ["macros", "webhooks-axum", "cache-me", "throttle"] }
 
 
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres", "macros", "migrate", "chrono"] }
+sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres", "macros", "migrate", "chrono", "tls-rustls"] }
 subtle = "2.6.1"
+percent-encoding = "2.3.2"
 
 zip = { version = "9", default-features = false, features = ["deflate"] }
 bytes = "1.11.1"

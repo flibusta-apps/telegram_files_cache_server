@@ -4,9 +4,10 @@ use crate::{config, repository::CachedFileRepository, serializers::CachedFile, v
 
 use super::{
     download_utils::spool_body_capped,
-    downloader::get_filename,
+    downloader::{get_filename, FilenameData},
     telegram_files::{
-        download_from_telegram_files, upload_bytes_to_telegram_files, UploadData, UploadPayload,
+        download_from_telegram_files, files_download_body_idle, upload_bytes_to_telegram_files,
+        UploadData, UploadPayload,
     },
     zip_utils::{transform_zip_file, MAX_REUSE_BYTES},
 };
@@ -30,10 +31,8 @@ pub enum ReuseKind {
 }
 
 /// Default-deny allowlist of object types eligible for cross-normalized reuse.
-/// `html` is deliberately excluded: its cold path names zip archives with
-/// `force_zip=true` (producing a `.html.zip` document name) while `/filename` always
-/// resolves the non-zip (`.html`) name, so reuse would produce a wrongly-named
-/// document for that type.
+/// `html` is deliberately excluded: `/filename` does not tell us whether the
+/// downloader produced raw HTML or an archive.
 pub fn reuse_kind(object_type: &str) -> Option<ReuseKind> {
     match object_type {
         "fb2" | "epub" | "mobi" => Some(ReuseKind::IdenticalBytes),
@@ -59,7 +58,7 @@ fn wrap_source_preference(is_normalized: bool) -> [bool; 2] {
 }
 
 pub enum ReuseOutcome {
-    Uploaded(UploadData),
+    Uploaded(UploadData, FilenameData),
     NotEligible,
 }
 
@@ -322,7 +321,13 @@ pub(crate) async fn reuse_from_source(
         }
     };
 
-    let source_file = match spool_body_capped(response, MAX_REUSE_BYTES).await {
+    let source_file = match spool_body_capped(
+        response,
+        MAX_REUSE_BYTES,
+        Some(files_download_body_idle()),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(err) => {
             tracing::warn!(
@@ -380,8 +385,6 @@ pub(crate) async fn reuse_from_source(
         None => None,
     };
 
-    let document_filename = target_filename.filename_ascii;
-
     let final_file = match kind {
         ReuseKind::IdenticalBytes => source_file,
         ReuseKind::WrapZip { inner_type } | ReuseKind::RepackZip { inner_type } => {
@@ -428,7 +431,7 @@ pub(crate) async fn reuse_from_source(
     let upload_result = upload_bytes_to_telegram_files(
         UploadPayload {
             file: final_file,
-            filename: document_filename,
+            filename: target_filename.filename.clone(),
             caption: caption.to_string(),
         },
         max_retries,
@@ -452,7 +455,7 @@ pub(crate) async fn reuse_from_source(
         }
     }
 
-    Ok(ReuseOutcome::Uploaded(upload_result))
+    Ok(ReuseOutcome::Uploaded(upload_result, target_filename))
 }
 
 #[cfg(test)]
