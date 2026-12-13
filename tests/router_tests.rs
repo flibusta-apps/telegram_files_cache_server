@@ -1,8 +1,12 @@
 use axum::{
-    body::Body,
+    body::{to_bytes, Body},
     http::{Request, StatusCode},
 };
 use sqlx::postgres::PgPoolOptions;
+use telegram_files_cache_server::config::CONFIG;
+use telegram_files_cache_server::services::reuse::{
+    try_reuse_from_opposite_normalized, ReuseOutcome,
+};
 use telegram_files_cache_server::views::get_router;
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
@@ -104,4 +108,40 @@ async fn health_check_returns_200_without_auth() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn metrics_exports_application_counter() {
+    let app = test_app().await;
+
+    // HTML is not eligible for cross-normalized reuse, so this records a
+    // production metric without touching Postgres or Telegram.
+    let outcome = try_reuse_from_opposite_normalized(1, "html", false, &lazy_pool(), "", 0)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ReuseOutcome::NotEligible));
+    let expected_label = if CONFIG.cross_normalized_reuse {
+        "unsupported_type"
+    } else {
+        "disabled"
+    };
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("Authorization", &CONFIG.api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let metrics = std::str::from_utf8(&body).unwrap();
+    let expected = format!("cross_normalized_reuse_total{{outcome=\"{expected_label}\"}} 1");
+    assert!(
+        metrics.lines().any(|line| line == expected),
+        "missing {expected} in:\n{metrics}"
+    );
 }
